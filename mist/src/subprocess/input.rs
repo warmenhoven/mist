@@ -1,8 +1,7 @@
-use shared_memory::{Shmem, ShmemConf};
+use iceoryx2::{port::publisher::Publisher, prelude::*};
 use std::{
     ffi::{CStr, CString},
     os::raw::{c_char, c_int, c_ushort},
-    sync::atomic::Ordering,
 };
 
 use super::MistServerService;
@@ -14,51 +13,91 @@ use crate::{
 };
 
 pub struct SteamInputData {
-    shmem: Shmem,
+    publisher: Publisher<MistInputService, MistInputState, ()>,
+    _node: Node<MistInputService>,
+    service_name: String,
+    state: Box<MistInputState>,
+    send_error_logged: bool,
     analog_actions: Vec<MistInputAnalogActionHandle>,
     digital_actions: Vec<MistInputDigitalActionHandle>,
 }
 
+fn shmem_error(context: &str, err: impl std::fmt::Debug) -> Error {
+    eprintln!("[mist] Error setting up Steam Input shared memory ({context}): {err:?}");
+    Error::SteamInput(SteamInputError::ShmemError)
+}
+
 impl SteamInputData {
     pub fn new() -> Result<Self, Error> {
-        let shmem = match ShmemConf::new()
-            .size(std::mem::size_of::<MistInputStateBuffered>())
-            .create()
-        {
-            Ok(shmem) => shmem,
-            Err(err) => {
-                eprintln!("[mist] Error setting up shmem: {}", err);
-                return Err(Error::SteamInput(SteamInputError::ShmemError));
-            }
-        };
+        let service_name = format!("mist/steam_input/{}", std::process::id());
 
-        let state_ptr = shmem.as_ptr() as *mut MistInputStateBuffered;
-        unsafe { *state_ptr = MistInputStateBuffered::default() };
+        let node = NodeBuilder::new()
+            .signal_handling_mode(SignalHandlingMode::Disabled)
+            .create::<MistInputService>()
+            .map_err(|err| shmem_error("node", err))?;
+
+        let name = ServiceName::new(&service_name).map_err(|err| shmem_error("name", err))?;
+
+        let service = node
+            .service_builder(&name)
+            .publish_subscribe::<MistInputState>()
+            .history_size(1)
+            .subscriber_max_buffer_size(2)
+            .enable_safe_overflow(true)
+            .max_publishers(1)
+            .max_subscribers(1)
+            .open_or_create()
+            .map_err(|err| shmem_error("service", err))?;
+
+        let publisher = service
+            .publisher_builder()
+            .create()
+            .map_err(|err| shmem_error("publisher", err))?;
 
         Ok(SteamInputData {
-            shmem,
+            publisher,
+            _node: node,
+            service_name,
+            state: Box::default(),
+            send_error_logged: false,
             analog_actions: Vec::new(),
             digital_actions: Vec::new(),
         })
     }
 
     pub fn os_id(&self) -> String {
-        self.shmem.get_os_id().to_owned()
+        self.service_name.clone()
     }
 
     pub fn run_frame(&mut self, steam_input: *mut steamworks_sys::ISteamInput) {
-        let state = unsafe { &mut *(self.shmem.as_ptr() as *mut MistInputStateBuffered) };
+        self.update_state(steam_input);
 
-        let next_subprocess_cursor =
-            (state.subprocess_cursor.load(Ordering::Relaxed) + 1) % MIST_INPUT_STATE_BUFFER_SIZE;
+        let result = self
+            .publisher
+            .loan_uninit()
+            .map_err(|err| format!("{err:?}"))
+            .and_then(|sample| {
+                sample
+                    .write_payload(*self.state)
+                    .send()
+                    .map_err(|err| format!("{err:?}"))
+            });
 
-        if next_subprocess_cursor == state.library_cursor.load(Ordering::Relaxed) {
-            return;
+        match result {
+            Ok(_) => self.send_error_logged = false,
+            Err(err) => {
+                if !self.send_error_logged {
+                    eprintln!("[mist] Error publishing Steam Input state: {err}");
+                    self.send_error_logged = true;
+                }
+            }
         }
+    }
 
+    fn update_state(&mut self, steam_input: *mut steamworks_sys::ISteamInput) {
         unsafe { steamworks_sys::SteamAPI_ISteamInput_RunFrame(steam_input, true) };
 
-        let input_state = &mut state.buffer[next_subprocess_cursor as usize];
+        let input_state = &mut *self.state;
 
         input_state.input_handle_count = unsafe {
             steamworks_sys::SteamAPI_ISteamInput_GetConnectedControllers(
@@ -154,10 +193,6 @@ impl SteamInputData {
                     unsafe { std::mem::transmute::<_, MistInputMotionData>(motion_data) };
             }
         }
-
-        state
-            .subprocess_cursor
-            .store(next_subprocess_cursor, Ordering::Relaxed);
     }
 }
 

@@ -1,8 +1,9 @@
-use shared_memory::{Shmem, ShmemConf};
+use iceoryx2::{port::subscriber::Subscriber, prelude::*};
+use parking_lot::RwLock;
 use std::{
     ffi::CStr,
     os::raw::{c_char, c_int, c_ushort},
-    sync::atomic::Ordering,
+    panic::AssertUnwindSafe,
 };
 
 use crate::{
@@ -12,65 +13,87 @@ use crate::{
     types::*,
 };
 
-static mut MIST_INPUT_BUFFER: usize = 0;
-static mut MIST_INPUT_STATE: *mut MistInputStateBuffered = std::ptr::null_mut();
+lazy_static::lazy_static! {
+    static ref MIST_INPUT_STATE: RwLock<MistInputState> = RwLock::new(MistInputState::default());
+}
 
 macro_rules! get_input_state {
     () => {
-        &unsafe { &*MIST_INPUT_STATE }.buffer[unsafe { MIST_INPUT_BUFFER }]
+        MIST_INPUT_STATE.read()
     };
 }
 
 pub struct MistSteamInputClient {
-    shmem: Shmem,
+    subscriber: Subscriber<MistInputService, MistInputState, ()>,
+    _node: Node<MistInputService>,
 }
 
 impl MistSteamInputClient {
-    fn setup(subprocess: &mut MistSubprocess, os_id: String) -> MistResult {
-        let shmem = match ShmemConf::new()
-            .os_id(&os_id)
-            .size(std::mem::size_of::<MistInputStateBuffered>())
+    fn connect(service_name: &str) -> Result<Self, String> {
+        let node = NodeBuilder::new()
+            .signal_handling_mode(SignalHandlingMode::Disabled)
+            .create::<MistInputService>()
+            .map_err(|err| format!("node: {err:?}"))?;
+
+        let name = ServiceName::new(service_name).map_err(|err| format!("name: {err:?}"))?;
+
+        let service = node
+            .service_builder(&name)
+            .publish_subscribe::<MistInputState>()
             .open()
-        {
-            Ok(shmem) => shmem,
-            Err(_err) => {
-                return Error::SteamInput(SteamInputError::ShmemError).into();
-            }
-        };
+            .map_err(|err| format!("service: {err:?}"))?;
 
-        unsafe {
-            MIST_INPUT_STATE = shmem.as_ptr() as *mut _;
-        }
+        let subscriber = service
+            .subscriber_builder()
+            .create()
+            .map_err(|err| format!("subscriber: {err:?}"))?;
 
-        subprocess.state_mut().input_client = Some(MistSteamInputClient { shmem });
+        Ok(MistSteamInputClient {
+            subscriber,
+            _node: node,
+        })
+    }
+
+    fn setup(subprocess: &mut MistSubprocess, service_name: String) -> MistResult {
+        let client =
+            match std::panic::catch_unwind(AssertUnwindSafe(|| Self::connect(&service_name))) {
+                Ok(Ok(client)) => client,
+                Ok(Err(err)) => {
+                    crate::mist_log_error(&format!(
+                        "Error setting up Steam Input shared memory ({err})"
+                    ));
+                    return Error::SteamInput(SteamInputError::ShmemError).into();
+                }
+                Err(_) => {
+                    crate::mist_log_error("Panic while setting up Steam Input shared memory");
+                    return Error::SteamInput(SteamInputError::ShmemError).into();
+                }
+            };
+
+        *MIST_INPUT_STATE.write() = MistInputState::default();
+
+        subprocess.state_mut().input_client = Some(client);
 
         Success
     }
 
     fn run_frame(&mut self) -> MistResult {
-        let state = unsafe { &mut *(self.shmem.as_ptr() as *mut MistInputStateBuffered) };
+        let mut state = MIST_INPUT_STATE.write();
 
-        let next_library_cursor =
-            (state.library_cursor.load(Ordering::Relaxed) + 1) % MIST_INPUT_STATE_BUFFER_SIZE;
-
-        if next_library_cursor == state.subprocess_cursor.load(Ordering::Relaxed) {
-            return Success;
+        loop {
+            match self.subscriber.receive() {
+                Ok(Some(sample)) => *state = *sample,
+                Ok(None) => break,
+                Err(err) => {
+                    crate::mist_log_error(&format!("Error receiving Steam Input state: {err:?}"));
+                    break;
+                }
+            }
         }
-
-        unsafe {
-            MIST_INPUT_BUFFER = next_library_cursor as _;
-        }
-
-        state
-            .library_cursor
-            .store(next_library_cursor, Ordering::Relaxed);
 
         Success
     }
 }
-
-// The raw pointer inside shmem *should* be safe
-unsafe impl Send for MistSteamInputClient {}
 
 /// Makes the input controller use the action set
 /// Returns MistResult
@@ -568,9 +591,9 @@ pub extern "C" fn mist_steam_input_get_string_for_action_origin(
 pub extern "C" fn mist_steam_input_init(initialized: *mut bool) -> MistResult {
     let mut subprocess = get_subprocess!();
 
-    let (os_id, inited) = unwrap_client_result!(subprocess.client().steam_input().init());
+    let (service_name, inited) = unwrap_client_result!(subprocess.client().steam_input().init());
 
-    let res = MistSteamInputClient::setup(&mut *subprocess, os_id);
+    let res = MistSteamInputClient::setup(&mut *subprocess, service_name);
 
     unsafe { *initialized = inited };
 

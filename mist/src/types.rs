@@ -1,5 +1,5 @@
 use serde_derive::{Deserialize, Serialize};
-use std::{os::raw::c_float, sync::atomic::AtomicU8};
+use std::os::raw::c_float;
 
 use crate::consts::*;
 
@@ -948,6 +948,7 @@ pub struct MistInputMotionData {
 }
 
 #[derive(Clone, Copy)]
+#[repr(C)]
 pub struct MistInputStateGamepad {
     pub input_type: MistSteamInputType,
     pub input_handle: MistInputHandle,
@@ -970,6 +971,7 @@ impl Default for MistInputStateGamepad {
 }
 
 #[derive(Default, Clone, Copy)]
+#[repr(C)]
 pub struct MistInputState {
     pub input_handles: [MistInputHandle; MIST_STEAM_INPUT_MAX_COUNT],
     pub input_handle_count: i32,
@@ -977,10 +979,15 @@ pub struct MistInputState {
     pub gamepads: [MistInputStateGamepad; MIST_MAX_GAMEPADS],
 }
 
-/// cbindgen:ignore
-#[derive(Default)]
-pub struct MistInputStateBuffered {
-    pub library_cursor: AtomicU8,
-    pub subprocess_cursor: AtomicU8,
-    pub buffer: [MistInputState; MIST_INPUT_STATE_BUFFER_SIZE as usize],
+impl std::fmt::Debug for MistInputState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MistInputState")
+            .field("input_handle_count", &self.input_handle_count)
+            .field("gamepad_mapping", &self.gamepad_mapping)
+            .finish_non_exhaustive()
+    }
 }
+
+unsafe impl iceoryx2::prelude::ZeroCopySend for MistInputState {}
+
+pub(crate) type MistInputService = iceoryx2::prelude::ipc_threadsafe::Service;

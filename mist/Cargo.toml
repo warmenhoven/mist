@@ -12,7 +12,7 @@ parking_lot = "0.12"
 paste = "1.0"
 serde = "1.0"
 serde_derive = "1.0"
-shared_memory = "0.12"
+iceoryx2 = "0.10"
 steamworks-sys = { path = "../steamworks-sys", optional = true } # Only include steamworks for the binary
 
 [features]
